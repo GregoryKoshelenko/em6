@@ -530,7 +530,7 @@ static void managerTaskFn(void*) {
                 break;
             case Cmd::LogOff: logging = false; LOGI("log off"); break;
             case Cmd::Flush:  fm.op = FlashOp::Flush; xQueueSend(flashQ, &fm, portMAX_DELAY); break;
-            case Cmd::Erase:  fm.op = FlashOp::Erase; xQueueSend(flashQ, &fm, portMAX_DELAY); fullReported = false; break;
+            case Cmd::Erase:  fm.op = FlashOp::Erase; xQueueSend(flashQ, &fm, portMAX_DELAY); break;
             case Cmd::Dump:   fm.op = FlashOp::Dump;  xQueueSend(flashQ, &fm, portMAX_DELAY); break;
             case Cmd::Status:
                 LOGI("status: logging %s, period %lu s, flash %lu/%lu sectors%s, RAM buffer %u/%u records, "
@@ -556,6 +556,8 @@ static void managerTaskFn(void*) {
         if (flashFull) {
             logging = false;
             if (!fullReported) { LOGE("FLASH FULL: logging stopped"); fullReported = true; }
+        } else {
+            fullReported = false;                          // flash was erased: report the next "full" again
         }
         if (logging && s.rtcOk && s.climate.valid && s.epoch - lastLogEpoch >= LOG_PERIOD_S) {
             lastLogEpoch = s.epoch;
