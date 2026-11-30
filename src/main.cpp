@@ -538,6 +538,8 @@ static void managerTaskFn(void*) {
                      logging ? "ON" : "OFF", LOG_PERIOD_S, (unsigned long)(writeOffset / Config::SECTOR),
                      (unsigned long)(logPart->size / Config::SECTOR), flashFull ? " (FULL)" : "",
                      bufCount, REC_PER_SECTOR, (unsigned long)wakeups, (unsigned long)ESP.getFreeHeap());
+                LOGI("status: free stack (bytes) manager %u, sensor %u", (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                     (unsigned)uxTaskGetStackHighWaterMark(sensorTask));
                 if (s.climate.valid)
                     LOGI("status: last %02u:%02u:%02u T=%.2fC RH=%.2f%% P=%.1f mmHg", s.time.hour, s.time.min,
                          s.time.sec, s.climate.tempC, s.climate.humidity, s.climate.pressureHpa * 100.0f / 133.322f);
@@ -579,13 +581,17 @@ static void managerTaskFn(void*) {
 #if USE_LIGHT_SLEEP
         if ((int32_t)(millis() - awakeUntilMs) >= 0) {     // nobody is typing a command
             Serial.flush();                                // let the UART send everything first
+            // Hold the I2C bus for the whole sleep: no task may be in the middle of a transfer
+            // when the clocks stop, and no task may use the bus before it is started again.
+            xSemaphoreTake(i2cMutex, portMAX_DELAY);
             esp_sleep_enable_timer_wakeup((uint64_t)rest * 1000ULL);
             esp_light_sleep_start();
             ++wakeups;
-            // The I2C controller does not survive Light Sleep (seen in Wokwi): start it again.
-            xSemaphoreTake(i2cMutex, portMAX_DELAY);
+            // I2C and SPI controllers do not survive Light Sleep (seen in Wokwi): start both again.
             Wire.end();
             Wire.begin(Config::SDA_PIN, Config::SCL_PIN, Config::I2C_HZ);
+            SPI.end();
+            SPI.begin(Config::SPI_SCK, Config::SPI_MISO, Config::SPI_MOSI, Config::BME_CS);
             xSemaphoreGive(i2cMutex);
             if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UART)
                 awakeUntilMs = millis() + AWAKE_AFTER_UART_MS;   // the waking byte is lost, so stay awake
@@ -627,11 +633,11 @@ void setup() {
     flashQ   = xQueueCreate(8, sizeof(FlashMsg));
     cmdQ     = xQueueCreate(4, sizeof(Cmd));
 
-    xTaskCreate(flashTaskFn,   "flash",   4096, nullptr, 3, nullptr);
-    xTaskCreate(sensorTaskFn,  "sensor",  4096, nullptr, 3, &sensorTask);
-    xTaskCreate(displayTaskFn, "display", 4096, nullptr, 2, nullptr);
-    xTaskCreate(uartTaskFn,    "uart",    4096, nullptr, 2, nullptr);
-    xTaskCreate(managerTaskFn, "manager", 4096, nullptr, 4, &managerTask);
+    xTaskCreate(flashTaskFn,   "flash",   8192, nullptr, 3, nullptr);
+    xTaskCreate(sensorTaskFn,  "sensor",  8192, nullptr, 3, &sensorTask);
+    xTaskCreate(displayTaskFn, "display", 8192, nullptr, 2, nullptr);
+    xTaskCreate(uartTaskFn,    "uart",    8192, nullptr, 2, nullptr);
+    xTaskCreate(managerTaskFn, "manager", 8192, nullptr, 4, &managerTask);
     LOGI("RTOS Data Logger started: 5 tasks, log every %lu s, Light Sleep %s", LOG_PERIOD_S,
          USE_LIGHT_SLEEP ? "on" : "off");
     LOGI("commands: status | log on | log off | flush | erase | dump");
