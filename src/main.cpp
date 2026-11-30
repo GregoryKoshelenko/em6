@@ -1,14 +1,33 @@
-// Lesson 43 (module 4.4): SPI. BME280 over SPI added to the lesson 42 clock.
-//  - I2C bus: SSD1306 (0x3C) + DS1307 RTC (0x68), as in lesson 42
-//  - SPI bus: BME280 (own register-level driver, datasheet compensation)
-//  - screen: date, time, then T / RH / P; BME280 read every 500 ms, no delay()
-//  - every value shown on the screen is duplicated to the log
+// Lesson 67 (module 6): mini project "RTOS Data Logger".
+// FreeRTOS, 5 tasks:
+//   Sensor  - reads BME280 (SPI) and DS1307 (I2C) when Manager asks
+//   UART    - receives commands: status, log on, log off, flush (+ erase, dump)
+//   Display - draws the latest sample on the SSD1306 (I2C)
+//   Manager - system logic: 1 s cycle, decides what to log, Light Sleep
+//   Flash   - collects records in a RAM buffer of one flash sector (4096 B)
+//             and writes it to the own partition "logdata" only when it is full
+// Queue between tasks, Mutex on the shared I2C bus (RTC + OLED).
 // In Wokwi the BME280 is a custom chip (bme280.chip.c), Wokwi has no built-in one.
 #include <Arduino.h>
 #include <Wire.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include "esp_partition.h"
+#include "esp_sleep.h"
+#include "driver/uart.h"
+
+// ---------- settings ----------
+#define LOG_PERIOD_MIN     1      // N: one record to flash every N minutes
+#define FAST_LOG_DEMO      0      // 1 = one record every second (only to fill flash quickly in the simulator)
+#define USE_LIGHT_SLEEP    1      // 0 = plain vTaskDelay instead of Light Sleep
+#define AWAKE_AFTER_UART_MS 10000 // stay awake after UART activity so a whole command can be typed
+
+#if FAST_LOG_DEMO
+#define LOG_PERIOD_S 1UL
+#else
+#define LOG_PERIOD_S (LOG_PERIOD_MIN * 60UL)
+#endif
 
 struct Config {
     // I2C
@@ -27,15 +46,16 @@ struct Config {
     static constexpr uint8_t  WIDTH     = 128;
     static constexpr uint8_t  HEIGHT    = 64;
     // Timing
-    static constexpr uint32_t RTC_POLL_MS = 100;
-    static constexpr uint32_t BME_POLL_MS = 500;   // "not less than once per second"
+    static constexpr uint32_t CYCLE_MS  = 1000;  // wake up every second
+    // Flash
+    static constexpr uint32_t SECTOR    = 4096;
 };
 
-// ---------- Log: level + timestamp + tag, one line per event ----------
+// ---------- log ----------
 #define LOGI(fmt, ...) Serial.printf("[%8lu][I][app] " fmt "\n", (unsigned long)millis(), ##__VA_ARGS__)
 #define LOGE(fmt, ...) Serial.printf("[%8lu][E][app] " fmt "\n", (unsigned long)millis(), ##__VA_ARGS__)
 
-// Declared before any function (the .ino preprocessor puts prototypes above the first function).
+// Types are declared before any function (the .ino preprocessor puts prototypes above the first function).
 struct DateTime {
     uint8_t  sec, min, hour;
     uint8_t  day, month;
@@ -49,17 +69,43 @@ struct Climate {
     bool  valid;
 };
 
-// Text lines built once, so the screen and the log show the same values.
-struct ScreenText {
-    char date[20];
-    char tempHum[24];
-    char press[24];
-};
-
 struct Bme280Calib {
     uint16_t T1; int16_t T2, T3;
     uint16_t P1; int16_t P2, P3, P4, P5, P6, P7, P8, P9;
     uint8_t  H1; int16_t H2; uint8_t H3; int16_t H4, H5; int8_t H6;
+};
+
+// One sample: Sensor -> Manager -> Display.
+struct Sample {
+    DateTime time;
+    uint32_t epoch;     // seconds since 1970-01-01 (from the DS1307)
+    Climate  climate;
+    bool     rtcOk;
+};
+
+// Binary log record in flash: 10 bytes, little endian, no padding.
+struct __attribute__((packed)) LogRecord {
+    uint32_t timestamp;   // DS1307 time, unix seconds
+    int16_t  temp100;     // °C x 100
+    uint16_t hum100;      // %RH x 100
+    uint16_t pressMmHg;   // mm Hg
+};
+
+enum class FlashOp : uint8_t { Record, Flush, Erase, Dump };
+struct FlashMsg {
+    FlashOp   op;
+    LogRecord rec;
+};
+
+enum class Cmd : uint8_t { Status, LogOn, LogOff, Flush, Erase, Dump };
+
+// What the display shows besides the sample.
+struct DisplayMsg {
+    Sample   s;
+    bool     logging;
+    bool     flashFull;
+    uint16_t sectorsUsed, sectorsTotal;
+    uint16_t bufRecords;
 };
 
 static Adafruit_SSD1306 oled(Config::WIDTH, Config::HEIGHT, &Wire, -1);
@@ -221,69 +267,349 @@ static uint8_t dayOfWeek(uint16_t y, uint8_t m, uint8_t d) {
     return (y + y / 4 - y / 100 + y / 400 + k[m - 1] + d) % 7;
 }
 
-// ======================= Display =======================
+// Days since 1970-01-01 (H. Hinnant's days_from_civil).
+static uint32_t toEpoch(const DateTime& t) {
+    int y = t.year;
+    const unsigned m = t.month, d = t.day;
+    y -= m <= 2;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int32_t days = era * 146097 + (int32_t)doe - 719468;
+    return (uint32_t)days * 86400UL + t.hour * 3600UL + t.min * 60UL + t.sec;
+}
+
+// ======================= RTOS objects =======================
+static SemaphoreHandle_t i2cMutex;   // RTC and OLED share one I2C bus
+static QueueHandle_t sampleQ;        // Sensor  -> Manager   (Sample)
+static QueueHandle_t displayQ;       // Manager -> Display   (DisplayMsg, length 1, overwrite)
+static QueueHandle_t flashQ;         // Manager -> Flash     (FlashMsg)
+static QueueHandle_t cmdQ;           // UART    -> Manager   (Cmd)
+static TaskHandle_t sensorTask, managerTask;
+
+static volatile uint32_t awakeUntilMs = 0;   // UART keeps the chip awake until this time
+static volatile bool flashBusy = false;
+
+// Flash state, owned by the Flash task (others only read it).
+static const esp_partition_t* logPart = nullptr;
+static volatile uint32_t writeOffset = 0;    // next free sector in the partition
+static volatile uint16_t bufCount = 0;       // records waiting in RAM
+static volatile bool flashFull = false;
+
+static constexpr uint16_t REC_PER_SECTOR = Config::SECTOR / sizeof(LogRecord);   // 409
+
+// ======================= Sensor task =======================
+static void sensorTaskFn(void*) {
+    static Bme280 bme;
+    bool bmeOk = bme.init();
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);          // Manager says "read now"
+        Sample s{};
+        if (!bmeOk) bmeOk = bme.init();
+        if (bmeOk) s.climate = bme.read();
+
+        bool halted = false;
+        xSemaphoreTake(i2cMutex, portMAX_DELAY);
+        s.rtcOk = rtcRead(s.time, halted) && !halted;
+        xSemaphoreGive(i2cMutex);
+        if (s.rtcOk) s.epoch = toEpoch(s.time);
+
+        xQueueSend(sampleQ, &s, 0);
+    }
+}
+
+// ======================= UART task =======================
+static void uartTaskFn(void*) {
+    char line[32];
+    size_t len = 0;
+    for (;;) {
+        while (Serial.available()) {
+            awakeUntilMs = millis() + AWAKE_AFTER_UART_MS;
+            const char ch = Serial.read();
+            if (ch == '\r' || ch == '\n') {
+                if (!len) continue;
+                line[len] = '\0';
+                len = 0;
+                Cmd c;
+                if      (!strcmp(line, "status"))  c = Cmd::Status;
+                else if (!strcmp(line, "log on"))  c = Cmd::LogOn;
+                else if (!strcmp(line, "log off")) c = Cmd::LogOff;
+                else if (!strcmp(line, "flush"))   c = Cmd::Flush;
+                else if (!strcmp(line, "erase"))   c = Cmd::Erase;
+                else if (!strcmp(line, "dump"))    c = Cmd::Dump;
+                else { LOGE("unknown command '%s' (status, log on, log off, flush, erase, dump)", line); continue; }
+                xQueueSend(cmdQ, &c, 0);
+            } else if (len < sizeof(line) - 1 && ch >= ' ') {
+                line[len++] = ch;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// ======================= Display task =======================
 static const char* const DAYS[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 
-static bool displayInit() {
-    if (!oled.begin(SSD1306_SWITCHCAPVCC, Config::OLED_ADDR)) return false;
-    oled.setTextColor(SSD1306_WHITE);
+static void draw(const DisplayMsg& m) {
+    char buf[28];
+    const DateTime& t = m.s.time;
     oled.clearDisplay();
-    oled.display();
-    return true;
-}
+    oled.setTextSize(1);
 
-static ScreenText buildText(const DateTime& t, const Climate& c) {
-    ScreenText s;
-    snprintf(s.date, sizeof(s.date), "%s %02u.%02u.%04u",
-             DAYS[dayOfWeek(t.year, t.month, t.day)], t.day, t.month, t.year);
-    if (c.valid) {
-        snprintf(s.tempHum, sizeof(s.tempHum), "T:%.1fC  RH:%.0f%%", c.tempC, c.humidity);
-        snprintf(s.press, sizeof(s.press), "P:%.0f hPa", c.pressureHpa);
+    if (m.s.rtcOk) {
+        snprintf(buf, sizeof(buf), "%s %02u.%02u.%04u", DAYS[dayOfWeek(t.year, t.month, t.day)], t.day, t.month, t.year);
+        oled.setCursor(0, 0);
+        oled.print(buf);
+        snprintf(buf, sizeof(buf), "%02u:%02u", t.hour, t.min);
+        oled.setTextSize(2);
+        oled.setCursor(0, 10);
+        oled.print(buf);
+        snprintf(buf, sizeof(buf), ":%02u", t.sec);
+        oled.setTextSize(1);
+        oled.setCursor(60, 17);
+        oled.print(buf);
     } else {
-        snprintf(s.tempHum, sizeof(s.tempHum), "BME280: no data");
-        s.press[0] = '\0';
+        oled.setCursor(0, 0);
+        oled.print("RTC error");
     }
-    return s;
-}
-
-static void displayAll(const DateTime& t, const ScreenText& s) {
-    char buf[8];
-    oled.clearDisplay();
 
     oled.setTextSize(1);
-    oled.setCursor((Config::WIDTH - strlen(s.date) * 6) / 2, 0);
-    oled.print(s.date);
+    const Climate& c = m.s.climate;
+    if (c.valid) {
+        snprintf(buf, sizeof(buf), "T %.1fC  RH %.0f%%", c.tempC, c.humidity);
+        oled.setCursor(0, 28);
+        oled.print(buf);
+        snprintf(buf, sizeof(buf), "P %.0f mmHg", c.pressureHpa * 100.0f / 133.322f);
+        oled.setCursor(0, 38);
+        oled.print(buf);
+    } else {
+        oled.setCursor(0, 28);
+        oled.print("BME280: no data");
+    }
 
-    snprintf(buf, sizeof(buf), "%02u:%02u", t.hour, t.min);   // large HH:MM
-    oled.setTextSize(3);
-    oled.setCursor(2, 11);
-    oled.print(buf);
-    snprintf(buf, sizeof(buf), ":%02u", t.sec);
-    oled.setTextSize(2);
-    oled.setCursor(92, 19);
-    oled.print(buf);
-
-    oled.setTextSize(1);
-    oled.setCursor(2, 39);
-    oled.print(s.tempHum);
-    oled.setCursor(2, 49);
-    oled.print(s.press);
-
-    oled.drawRect(4, 58, 120, 5, SSD1306_WHITE);              // seconds bar
-    oled.fillRect(5, 59, (118 * (t.sec + 1)) / 60, 3, SSD1306_WHITE);
-
+    oled.drawFastHLine(0, 50, Config::WIDTH, SSD1306_WHITE);
+    oled.setCursor(0, 55);
+    if (m.flashFull) {
+        oled.print("FLASH FULL: log off");
+    } else {
+        snprintf(buf, sizeof(buf), "LOG %s %u/%u +%u", m.logging ? "ON " : "OFF",
+                 m.sectorsUsed, m.sectorsTotal, m.bufRecords);
+        oled.print(buf);
+    }
     oled.display();
 }
 
-// ======================= App =======================
-static Bme280  bme;
-static Climate climate = { 0, 0, 0, false };
-static bool bmeOk = false;
+static void displayTaskFn(void*) {
+    DisplayMsg m;
+    for (;;) {
+        xQueueReceive(displayQ, &m, portMAX_DELAY);
+        xSemaphoreTake(i2cMutex, portMAX_DELAY);
+        draw(m);
+        xSemaphoreGive(i2cMutex);
+        xTaskNotifyGive(managerTask);                     // "screen is updated"
+    }
+}
 
+// ======================= Flash writer task =======================
+static void writeSector(const uint8_t* buf) {
+    esp_partition_erase_range(logPart, writeOffset, Config::SECTOR);
+    const esp_err_t err = esp_partition_write(logPart, writeOffset, buf, Config::SECTOR);
+    if (err != ESP_OK) LOGE("flash write error %d at 0x%05lX", err, (unsigned long)writeOffset);
+    else LOGI("flash: sector %lu written (offset 0x%05lX)", (unsigned long)(writeOffset / Config::SECTOR),
+              (unsigned long)writeOffset);
+    writeOffset += Config::SECTOR;
+    if (writeOffset >= logPart->size) {
+        flashFull = true;
+        LOGE("FLASH FULL: partition 'logdata' is full, logging stopped (command 'erase' clears it)");
+    }
+}
+
+static void printRecord(const LogRecord& r) {
+    const uint32_t s = r.timestamp % 86400;
+    Serial.printf("  ts=%lu (%02lu:%02lu:%02lu)  T=%.2fC  RH=%.2f%%  P=%u mmHg\n", (unsigned long)r.timestamp,
+                  (unsigned long)(s / 3600), (unsigned long)(s / 60 % 60), (unsigned long)(s % 60),
+                  r.temp100 / 100.0, r.hum100 / 100.0, r.pressMmHg);
+}
+
+static void dumpLog(const uint8_t* ram) {
+    LogRecord r;
+    uint32_t n = 0;
+    Serial.println("dump: flash");
+    for (uint32_t off = 0; off < writeOffset; off += Config::SECTOR) {
+        for (uint16_t i = 0; i < REC_PER_SECTOR; ++i) {
+            esp_partition_read(logPart, off + i * sizeof(LogRecord), &r, sizeof(r));
+            if (r.timestamp == 0xFFFFFFFF) break;          // rest of a flushed sector is empty
+            printRecord(r);
+            ++n;
+        }
+    }
+    Serial.println("dump: RAM buffer");
+    for (uint16_t i = 0; i < bufCount; ++i) {
+        memcpy(&r, ram + i * sizeof(LogRecord), sizeof(r));
+        printRecord(r);
+    }
+    Serial.printf("dump: %lu records in flash, %u in RAM buffer\n", (unsigned long)n, bufCount);
+}
+
+static void flashTaskFn(void*) {
+    static uint8_t buf[Config::SECTOR];                    // exactly one flash sector
+    memset(buf, 0xFF, sizeof(buf));
+
+    // No metadata in flash: the first erased sector is where writing continues.
+    uint32_t first4 = 0;
+    writeOffset = logPart->size;
+    for (uint32_t off = 0; off < logPart->size; off += Config::SECTOR) {
+        esp_partition_read(logPart, off, &first4, 4);
+        if (first4 == 0xFFFFFFFF) { writeOffset = off; break; }
+    }
+    flashFull = writeOffset >= logPart->size;
+    LOGI("flash: partition 'logdata' at 0x%06lX, %lu KB, %lu sectors used, %u records per sector",
+         (unsigned long)logPart->address, (unsigned long)(logPart->size / 1024),
+         (unsigned long)(writeOffset / Config::SECTOR), REC_PER_SECTOR);
+
+    FlashMsg m;
+    for (;;) {
+        xQueueReceive(flashQ, &m, portMAX_DELAY);
+        flashBusy = true;
+        switch (m.op) {
+        case FlashOp::Record:
+            if (flashFull) break;
+            memcpy(buf + bufCount * sizeof(LogRecord), &m.rec, sizeof(LogRecord));
+            bufCount = bufCount + 1;
+            if (bufCount >= REC_PER_SECTOR) {              // buffer full -> one sector to flash
+                writeSector(buf);
+                memset(buf, 0xFF, sizeof(buf));
+                bufCount = 0;
+            }
+            break;
+        case FlashOp::Flush:
+            if (flashFull)          LOGE("flush: flash is full");
+            else if (!bufCount)     LOGI("flush: RAM buffer is empty");
+            else {
+                LOGI("flush: %u records -> flash", bufCount);
+                writeSector(buf);                          // rest of the sector stays 0xFF
+                memset(buf, 0xFF, sizeof(buf));
+                bufCount = 0;
+            }
+            break;
+        case FlashOp::Erase:
+            esp_partition_erase_range(logPart, 0, logPart->size);
+            writeOffset = 0;
+            flashFull = false;
+            memset(buf, 0xFF, sizeof(buf));
+            bufCount = 0;
+            LOGI("erase: partition 'logdata' erased");
+            break;
+        case FlashOp::Dump:
+            dumpLog(buf);
+            break;
+        }
+        flashBusy = false;
+    }
+}
+
+// ======================= Manager task =======================
+static void managerTaskFn(void*) {
+    bool logging = true;
+    bool fullReported = false;
+    uint32_t lastLogEpoch = 0, wakeups = 0;
+    Sample s{};
+
+    for (;;) {
+        const uint32_t t0 = millis();
+
+        // 1. Commands from UART.
+        Cmd c;
+        while (xQueueReceive(cmdQ, &c, 0) == pdTRUE) {
+            FlashMsg fm{};
+            switch (c) {
+            case Cmd::LogOn:
+                if (flashFull) LOGE("log on: flash is full, use 'erase' first");
+                else { logging = true; LOGI("log on: one record every %lu s", LOG_PERIOD_S); }
+                break;
+            case Cmd::LogOff: logging = false; LOGI("log off"); break;
+            case Cmd::Flush:  fm.op = FlashOp::Flush; xQueueSend(flashQ, &fm, portMAX_DELAY); break;
+            case Cmd::Erase:  fm.op = FlashOp::Erase; xQueueSend(flashQ, &fm, portMAX_DELAY); break;
+            case Cmd::Dump:   fm.op = FlashOp::Dump;  xQueueSend(flashQ, &fm, portMAX_DELAY); break;
+            case Cmd::Status:
+                LOGI("status: logging %s, period %lu s, flash %lu/%lu sectors%s, RAM buffer %u/%u records, "
+                     "wakeups %lu, free heap %lu B",
+                     logging ? "ON" : "OFF", LOG_PERIOD_S, (unsigned long)(writeOffset / Config::SECTOR),
+                     (unsigned long)(logPart->size / Config::SECTOR), flashFull ? " (FULL)" : "",
+                     bufCount, REC_PER_SECTOR, (unsigned long)wakeups, (unsigned long)ESP.getFreeHeap());
+                LOGI("status: free stack (bytes) manager %u, sensor %u", (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                     (unsigned)uxTaskGetStackHighWaterMark(sensorTask));
+                if (s.climate.valid)
+                    LOGI("status: last %02u:%02u:%02u T=%.2fC RH=%.2f%% P=%.1f mmHg", s.time.hour, s.time.min,
+                         s.time.sec, s.climate.tempC, s.climate.humidity, s.climate.pressureHpa * 100.0f / 133.322f);
+                break;
+            }
+        }
+
+        // 2. Read the sensors.
+        xTaskNotifyGive(sensorTask);
+        if (xQueueReceive(sampleQ, &s, pdMS_TO_TICKS(300)) != pdTRUE) { LOGE("no sample from Sensor task"); s = Sample{}; }
+        if (!s.rtcOk) LOGE("RTC (DS1307, 0x68) read failed");
+
+        // 3. Log to flash every LOG_PERIOD_S seconds of RTC time.
+        if (flashFull) {
+            logging = false;
+            if (!fullReported) { LOGE("FLASH FULL: logging stopped"); fullReported = true; }
+        } else {
+            fullReported = false;                          // flash was erased: report the next "full" again
+        }
+        if (logging && s.rtcOk && s.climate.valid && s.epoch - lastLogEpoch >= LOG_PERIOD_S) {
+            lastLogEpoch = s.epoch;
+            FlashMsg fm{};
+            fm.op = FlashOp::Record;
+            fm.rec.timestamp = s.epoch;
+            fm.rec.temp100   = (int16_t)lroundf(s.climate.tempC * 100.0f);
+            fm.rec.hum100    = (uint16_t)lroundf(s.climate.humidity * 100.0f);
+            fm.rec.pressMmHg = (uint16_t)lroundf(s.climate.pressureHpa * 100.0f / 133.322f);
+            xQueueSend(flashQ, &fm, portMAX_DELAY);
+        }
+
+        // 4. Update the display and wait until it is done.
+        DisplayMsg dm{ s, logging, flashFull, (uint16_t)(writeOffset / Config::SECTOR),
+                       (uint16_t)(logPart->size / Config::SECTOR), bufCount };
+        xQueueOverwrite(displayQ, &dm);
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(300));
+
+        // 5. Sleep until the next second. Flash work must be finished first.
+        while (uxQueueMessagesWaiting(flashQ) || flashBusy) vTaskDelay(pdMS_TO_TICKS(5));
+        const uint32_t spent = millis() - t0;
+        const uint32_t rest = spent < Config::CYCLE_MS ? Config::CYCLE_MS - spent : 1;
+#if USE_LIGHT_SLEEP
+        if ((int32_t)(millis() - awakeUntilMs) >= 0) {     // nobody is typing a command
+            Serial.flush();                                // let the UART send everything first
+            // Hold the I2C bus for the whole sleep: no task may be in the middle of a transfer
+            // when the clocks stop, and no task may use the bus before it is started again.
+            xSemaphoreTake(i2cMutex, portMAX_DELAY);
+            esp_sleep_enable_timer_wakeup((uint64_t)rest * 1000ULL);
+            esp_light_sleep_start();
+            ++wakeups;
+            // I2C and SPI controllers do not survive Light Sleep (seen in Wokwi): start both again.
+            Wire.end();
+            Wire.begin(Config::SDA_PIN, Config::SCL_PIN, Config::I2C_HZ);
+            SPI.end();
+            SPI.begin(Config::SPI_SCK, Config::SPI_MISO, Config::SPI_MOSI, Config::BME_CS);
+            xSemaphoreGive(i2cMutex);
+            if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UART)
+                awakeUntilMs = millis() + AWAKE_AFTER_UART_MS;   // the waking byte is lost, so stay awake
+            continue;
+        }
+#endif
+        vTaskDelay(pdMS_TO_TICKS(rest));
+    }
+}
+
+// ======================= setup =======================
 void setup() {
     Serial.begin(115200);
     Wire.begin(Config::SDA_PIN, Config::SCL_PIN, Config::I2C_HZ);
-    if (!displayInit()) LOGE("SSD1306 not found at 0x3C");
+    if (!oled.begin(SSD1306_SWITCHCAPVCC, Config::OLED_ADDR)) LOGE("SSD1306 not found at 0x3C");
+    oled.setTextColor(SSD1306_WHITE);
 
     DateTime t;
     bool halted = false;
@@ -291,31 +617,34 @@ void setup() {
         LOGI("RTC stopped or invalid -> set from build time");
         rtcWrite(compileTime());
     }
-    bmeOk = bme.init();
+
+    logPart = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "logdata");
+    if (!logPart) {
+        LOGE("partition 'logdata' not found: check partitions.csv");
+        oled.clearDisplay(); oled.setCursor(0, 0); oled.print("no 'logdata' partition"); oled.display();
+        for (;;) delay(1000);
+    }
+
+    // Wake from Light Sleep on UART RX too (the first bytes are used for waking and are lost).
+    uart_set_wakeup_threshold(UART_NUM_0, 3);
+    esp_sleep_enable_uart_wakeup(UART_NUM_0);
+
+    i2cMutex = xSemaphoreCreateMutex();
+    sampleQ  = xQueueCreate(1, sizeof(Sample));
+    displayQ = xQueueCreate(1, sizeof(DisplayMsg));
+    flashQ   = xQueueCreate(8, sizeof(FlashMsg));
+    cmdQ     = xQueueCreate(4, sizeof(Cmd));
+
+    xTaskCreate(flashTaskFn,   "flash",   8192, nullptr, 3, nullptr);
+    xTaskCreate(sensorTaskFn,  "sensor",  8192, nullptr, 3, &sensorTask);
+    xTaskCreate(displayTaskFn, "display", 8192, nullptr, 2, nullptr);
+    xTaskCreate(uartTaskFn,    "uart",    8192, nullptr, 2, nullptr);
+    xTaskCreate(managerTaskFn, "manager", 8192, nullptr, 4, &managerTask);
+    LOGI("RTOS Data Logger started: 5 tasks, log every %lu s, Light Sleep %s", LOG_PERIOD_S,
+         USE_LIGHT_SLEEP ? "on" : "off");
+    LOGI("commands: status | log on | log off | flush | erase | dump");
 }
 
 void loop() {
-    static uint32_t lastRtc = 0, lastBme = 0;
-    static int lastSec = -1;
-    const uint32_t now = millis();
-
-    // BME280: own timestamp, independent of the clock.
-    if (now - lastBme >= Config::BME_POLL_MS) {
-        lastBme = now;
-        if (!bmeOk) bmeOk = bme.init();               // retry if it was missing
-        if (bmeOk) climate = bme.read();
-    }
-
-    if (now - lastRtc < Config::RTC_POLL_MS) return;
-    lastRtc = now;
-
-    DateTime t;
-    bool halted = false;
-    if (!rtcRead(t, halted)) { LOGE("RTC read error (0x68)"); lastSec = -1; return; }
-    if (t.sec == lastSec) return;                      // redraw once per second
-    lastSec = t.sec;
-
-    const ScreenText s = buildText(t, climate);
-    displayAll(t, s);
-    LOGI("%s %02u:%02u:%02u | %s | %s", s.date, t.hour, t.min, t.sec, s.tempHum, s.press);
+    vTaskDelete(nullptr);   // all work is done in the tasks above
 }
