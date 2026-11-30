@@ -435,6 +435,7 @@ static void printRecord(const LogRecord& r) {
 static void dumpLog(const uint8_t* ram) {
     LogRecord r;
     uint32_t n = 0;
+    Serial.println("dump: flash");
     for (uint32_t off = 0; off < writeOffset; off += Config::SECTOR) {
         for (uint16_t i = 0; i < REC_PER_SECTOR; ++i) {
             esp_partition_read(logPart, off + i * sizeof(LogRecord), &r, sizeof(r));
@@ -443,11 +444,12 @@ static void dumpLog(const uint8_t* ram) {
             ++n;
         }
     }
-    Serial.printf("dump: %lu records in flash, %u in RAM buffer:\n", (unsigned long)n, bufCount);
+    Serial.println("dump: RAM buffer");
     for (uint16_t i = 0; i < bufCount; ++i) {
         memcpy(&r, ram + i * sizeof(LogRecord), sizeof(r));
         printRecord(r);
     }
+    Serial.printf("dump: %lu records in flash, %u in RAM buffer\n", (unsigned long)n, bufCount);
 }
 
 static void flashTaskFn(void*) {
