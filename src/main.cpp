@@ -548,6 +548,7 @@ static void managerTaskFn(void*) {
         // 2. Read the sensors.
         xTaskNotifyGive(sensorTask);
         if (xQueueReceive(sampleQ, &s, pdMS_TO_TICKS(300)) != pdTRUE) { LOGE("no sample from Sensor task"); s = Sample{}; }
+        if (!s.rtcOk) LOGE("RTC (DS1307, 0x68) read failed");
 
         // 3. Log to flash every LOG_PERIOD_S seconds of RTC time.
         if (flashFull) {
@@ -581,6 +582,11 @@ static void managerTaskFn(void*) {
             esp_sleep_enable_timer_wakeup((uint64_t)rest * 1000ULL);
             esp_light_sleep_start();
             ++wakeups;
+            // The I2C controller does not survive Light Sleep (seen in Wokwi): start it again.
+            xSemaphoreTake(i2cMutex, portMAX_DELAY);
+            Wire.end();
+            Wire.begin(Config::SDA_PIN, Config::SCL_PIN, Config::I2C_HZ);
+            xSemaphoreGive(i2cMutex);
             if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UART)
                 awakeUntilMs = millis() + AWAKE_AFTER_UART_MS;   // the waking byte is lost, so stay awake
             continue;
