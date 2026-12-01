@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "author": "Gregory Koshelenko (GK)",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-s3-devkitc-1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "chip-heater", "id": "heater", "top": 40, "left": -230, "attrs": { "ambient": "25", "gain": "100", "tau": "5", "delay": "0.3" } },
+    { "type": "wokwi-led", "id": "led1", "top": -90, "left": 180, "attrs": { "color": "orange", "label": "heater PWM" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": 0, "left": 170, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-pushbutton", "id": "btn1", "top": 120, "left": 180, "attrs": { "color": "green", "label": "SETPOINT", "bounce": "0" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "heater:PWM", "esp:2", "orange", [] ],
+    [ "heater:TEMP", "esp:1", "green", [] ],
+    [ "heater:GND", "esp:GND.1", "black", [] ],
+    [ "esp:2", "r1:2", "orange", [] ],
+    [ "r1:1", "led1:A", "orange", [] ],
+    [ "led1:C", "esp:GND.1", "black", [] ],
+    [ "btn1:1.l", "esp:7", "green", [] ],
+    [ "btn1:2.r", "esp:GND.1", "black", [] ]
+  ],
+  "dependencies": {}
+}
