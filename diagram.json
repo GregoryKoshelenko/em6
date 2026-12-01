@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "author": "Gregory Koshelenko (GK)",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-s3-devkitc-1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "board-ssd1306", "id": "oled", "top": -100, "left": 180, "attrs": { "i2cAddress": "0x3c" } },
+    { "type": "chip-bme280", "id": "bme", "top": 170, "left": 200, "attrs": { "temperature": "23.4", "humidity": "45", "pressure": "1013" } },
+    { "type": "wokwi-ky-040", "id": "enc", "top": 40, "left": -230, "attrs": {} }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "oled:SDA", "esp:8", "blue", [] ],
+    [ "oled:SCL", "esp:9", "gold", [] ],
+    [ "oled:VCC", "esp:3V3.1", "red", [] ],
+    [ "oled:GND", "esp:GND.1", "black", [] ],
+    [ "bme:SCK", "esp:12", "green", [] ],
+    [ "bme:SDI", "esp:11", "violet", [] ],
+    [ "bme:SDO", "esp:13", "orange", [] ],
+    [ "bme:CSB", "esp:10", "white", [] ],
+    [ "bme:VCC", "esp:3V3.1", "red", [] ],
+    [ "bme:GND", "esp:GND.1", "black", [] ],
+    [ "enc:CLK", "esp:4", "cyan", [] ],
+    [ "enc:DT", "esp:5", "magenta", [] ],
+    [ "enc:SW", "esp:6", "gray", [] ],
+    [ "enc:VCC", "esp:3V3.1", "red", [] ],
+    [ "enc:GND", "esp:GND.1", "black", [] ]
+  ],
+  "dependencies": {}
+}
