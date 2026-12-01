@@ -337,8 +337,23 @@ void setup() {
 }
 
 void loop() {
-    static uint32_t lastPub = 0, lastScreen = 0;
+    static uint32_t lastPub = 0, lastScreen = 0, lastWifiTry = 0;
+    static bool wifiWasUp = false;
     const uint32_t now = millis();
+
+    // Wi-Fi watchdog: retry every 10 s; esp-mqtt reconnects to the broker by itself.
+    const bool wifiUp = WiFi.isConnected();
+    if (wifiUp != wifiWasUp) {
+        wifiWasUp = wifiUp;
+        if (wifiUp) LOGI("Wi-Fi connected, IP %s", WiFi.localIP().toString().c_str());
+        else        LOGE("Wi-Fi lost");
+    }
+    if (!wifiUp && now - lastWifiTry >= 10000) {
+        lastWifiTry = now;
+        LOGI("Wi-Fi: retry");
+        WiFi.disconnect();
+        WiFi.begin(WIFI_SSID, WIFI_PASS, 6);
+    }
 
     if (now - lastPub >= Config::PUBLISH_MS) {
         lastPub = now;
