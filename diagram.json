@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "author": "Gregory Koshelenko (GK)",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-s3-devkitc-1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "wokwi-led", "id": "led1", "top": -90, "left": 180, "attrs": { "color": "red", "label": "200ms" } },
+    { "type": "wokwi-led", "id": "led2", "top": -90, "left": 240, "attrs": { "color": "yellow", "label": "500ms" } },
+    { "type": "wokwi-led", "id": "led3", "top": -90, "left": 300, "attrs": { "color": "green", "label": "1000ms" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": 0, "left": 170, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-resistor", "id": "r2", "top": 0, "left": 230, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-resistor", "id": "r3", "top": 0, "left": 290, "rotate": 90, "attrs": { "value": "220" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "esp:2", "r1:2", "red", [] ],
+    [ "r1:1", "led1:A", "red", [] ],
+    [ "led1:C", "esp:GND.1", "black", [] ],
+    [ "esp:21", "r2:2", "gold", [] ],
+    [ "r2:1", "led2:A", "gold", [] ],
+    [ "led2:C", "esp:GND.1", "black", [] ],
+    [ "esp:19", "r3:2", "green", [] ],
+    [ "r3:1", "led3:A", "green", [] ],
+    [ "led3:C", "esp:GND.1", "black", [] ]
+  ],
+  "dependencies": {}
+}
