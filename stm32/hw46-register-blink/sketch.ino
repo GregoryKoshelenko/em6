@@ -2,6 +2,7 @@
 // Target: STM32F411CEU6 (Black Pill): LED PC13 (active LOW), KEY button PA0 (to GND).
 // Wokwi has no F411, so the same file also builds for STM32F103C8 (Blue Pill):
 // only the GPIO set-up differs (F4: MODER/PUPDR, F1: CRL/CRH), everything else is shared.
+// Wokwi (Blue Pill F103): https://wokwi.com/projects/482232603242056705
 //
 // Business logic uses registers only, no HAL:
 //   GPIO  - RCC clock enable, pin mode, IDR (read button), BSRR/ODR (drive LED)
