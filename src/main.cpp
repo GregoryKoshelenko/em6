@@ -14,7 +14,7 @@ struct Config {
     static constexpr uint32_t REPORT_EVERY_MS  = 5000;
     static constexpr float    NORMAL_MW        = 240.0f;   // CPU running (estimate, as in hw 2.3)
     static constexpr float    SLEEP_MW         = 0.8f;     // CPU could sleep (light sleep estimate)
-    static constexpr uint32_t STACK_WORDS      = 3072;
+    static constexpr uint32_t STACK_BYTES      = 4096;   // ESP-IDF counts stack in bytes
     static constexpr BaseType_t APP_CORE       = 1;        // Arduino core; core 0 runs Wi-Fi/system
 };
 constexpr uint8_t  Config::LED_PINS[3];
@@ -77,7 +77,7 @@ static void reportTask(void*) {
                       (unsigned long)(2 * Config::REPORT_EVERY_MS / Config::LED_PERIODS_MS[2]));
         Serial.printf("Active: %.3f %%   Idle (tasks Blocked): %.3f %%   ~Power if idle = sleep: %.3f mW\n",
                       activeRatio * 100.0f, idleRatio * 100.0f, power);
-        Serial.printf("Free stack (words): report %u\n", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+        Serial.printf("Free stack (bytes): report %u\n", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
     }
 }
 
@@ -90,9 +90,9 @@ void setup() {
     for (uint8_t i = 0; i < 3; ++i) {
         params[i] = {i, Config::LED_PINS[i], Config::LED_PERIODS_MS[i]};
         // Same priority for all LEDs: none of them must starve the others.
-        xTaskCreatePinnedToCore(blinkTask, names[i], Config::STACK_WORDS, &params[i], 2, nullptr, Config::APP_CORE);
+        xTaskCreatePinnedToCore(blinkTask, names[i], Config::STACK_BYTES, &params[i], 2, nullptr, Config::APP_CORE);
     }
-    xTaskCreatePinnedToCore(reportTask, "report", Config::STACK_WORDS, nullptr, 1, nullptr, Config::APP_CORE);
+    xTaskCreatePinnedToCore(reportTask, "report", Config::STACK_BYTES, nullptr, 1, nullptr, Config::APP_CORE);
 }
 
 void loop() {
