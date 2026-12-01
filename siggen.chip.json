@@ -1,0 +1,10 @@
+{
+  "name": "Signal generator (sine)",
+  "author": "Gregory Koshelenko (GK)",
+  "pins": ["OUT", "GND"],
+  "controls": [
+    { "id": "frequency", "label": "Frequency, Hz", "type": "range", "min": 0.5, "max": 50, "step": 0.5 },
+    { "id": "amplitude", "label": "Amplitude, V", "type": "range", "min": 0, "max": 1.5, "step": 0.05 },
+    { "id": "offset", "label": "Offset, V", "type": "range", "min": 0, "max": 3.0, "step": 0.05 }
+  ]
+}
