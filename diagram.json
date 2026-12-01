@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "author": "Gregory Koshelenko (GK)",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-s3-devkitc-1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "chip-siggen", "id": "gen", "top": 40, "left": -220, "attrs": { "frequency": "5", "amplitude": "1", "offset": "1.5" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "gen:OUT", "esp:1", "green", [] ],
+    [ "gen:GND", "esp:GND.1", "black", [] ]
+  ],
+  "dependencies": {}
+}
