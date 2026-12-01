@@ -104,9 +104,10 @@ static float readTempC() {
     return mv / 8.0f / 10.0f;                                                    // 10 mV per °C
 }
 
+// Bumpless change: the integral term is kept (it is stored in output units), so the
+// heater power does not jump when the gains are changed on the fly.
 static void applyGains(const Gains& g) {
     pid.setGains(g);
-    pid.reset(tempC);
     Serial.printf("gains (%s): Kp %.3f  Ki %.3f  Kd %.3f\n", g.name, g.kp, g.ki, g.kd);
 }
 
@@ -138,6 +139,7 @@ void setup() {
     ledcWrite(Config::PWM_PIN, 0);
     delay(50);
     tempC = readTempC();
+    pid.reset(tempC);
     Serial.println("Lesson 55: PID temperature control (heater PWM GPIO2, sensor GPIO1, button GPIO7)");
     applyGains(MANUAL_GAINS);
     stats.start(tempC, setpoint, millis());
