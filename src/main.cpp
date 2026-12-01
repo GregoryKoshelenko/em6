@@ -289,8 +289,9 @@ static void drawScreen() {
     if (count) {
         oled.setCursor(104, 0);
         oled.printf("%u/%u", shown + 1, count);
-        oled.setTextSize(2);
-        oled.setCursor(0, 14);
+        // Size 2 = 12 px per char: up to 10 chars fit in 128 px, longer names use size 1.
+        oled.setTextSize(strlen(n.name) <= 10 ? 2 : 1);
+        oled.setCursor(0, strlen(n.name) <= 10 ? 14 : 20);
         oled.print(n.name[0] ? n.name : "?");
         oled.setTextSize(1);
         oled.setCursor(0, 40);
