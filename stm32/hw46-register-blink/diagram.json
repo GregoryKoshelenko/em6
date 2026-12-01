@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "author": "Gregory Koshelenko (GK)",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-stm32-bluepill", "id": "stm32", "top": -150, "left": -90, "attrs": {} },
+    { "type": "wokwi-led", "id": "led1", "top": -260, "left": 140, "attrs": { "color": "red", "label": "PC13" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": -300, "left": 40, "attrs": { "value": "330" } },
+    { "type": "wokwi-pushbutton", "id": "btn1", "top": -60, "left": 160, "attrs": { "color": "blue", "label": "KEY PA0", "bounce": "1" } },
+    { "type": "wokwi-logic-analyzer", "id": "logic1", "top": 40, "left": 160, "attrs": {} }
+  ],
+  "connections": [
+    [ "stm32:A10", "$serialMonitor:TX", "green", [] ],
+    [ "stm32:A9", "$serialMonitor:RX", "green", [] ],
+    [ "stm32:3V3.1", "r1:1", "red", [] ],
+    [ "r1:2", "led1:A", "red", [] ],
+    [ "led1:C", "stm32:C13", "orange", [] ],
+    [ "btn1:1.l", "stm32:A0", "blue", [] ],
+    [ "btn1:2.r", "stm32:GND.2", "black", [] ],
+    [ "stm32:C13", "logic1:D0", "orange", [] ],
+    [ "stm32:GND.1", "logic1:GND", "black", [] ]
+  ],
+  "dependencies": {}
+}
